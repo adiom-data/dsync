@@ -31,6 +31,7 @@ type CosmosFlags struct {
 	CosmosDeleteInterval           *durationpb.Duration   `protobuf:"bytes,4,opt,name=cosmos_delete_interval,json=cosmosDeleteInterval,proto3" json:"cosmos_delete_interval,omitempty"`
 	CosmosParallelPartitionWorkers int32                  `protobuf:"varint,5,opt,name=cosmos_parallel_partition_workers,json=cosmosParallelPartitionWorkers,proto3" json:"cosmos_parallel_partition_workers,omitempty"`
 	CosmosStreamDeletesEnabled     bool                   `protobuf:"varint,6,opt,name=cosmos_stream_deletes_enabled,json=cosmosStreamDeletesEnabled,proto3" json:"cosmos_stream_deletes_enabled,omitempty"`
+	PerNamespaceStreams            bool                   `protobuf:"varint,7,opt,name=per_namespace_streams,json=perNamespaceStreams,proto3" json:"per_namespace_streams,omitempty"`
 	unknownFields                  protoimpl.UnknownFields
 	sizeCache                      protoimpl.SizeCache
 }
@@ -107,11 +108,18 @@ func (x *CosmosFlags) GetCosmosStreamDeletesEnabled() bool {
 	return false
 }
 
+func (x *CosmosFlags) GetPerNamespaceStreams() bool {
+	if x != nil {
+		return x.PerNamespaceStreams
+	}
+	return false
+}
+
 var File_adiom_commands_connectors_v1_cosmos_proto protoreflect.FileDescriptor
 
 const file_adiom_commands_connectors_v1_cosmos_proto_rawDesc = "" +
 	"\n" +
-	")adiom/commands/connectors/v1/cosmos.proto\x12\x1cadiom.commands.connectors.v1\x1a\x1ccommandargs/v1/options.proto\x1a\x1egoogle/protobuf/duration.proto\x1a(adiom/commands/connectors/v1/mongo.proto\"\x95\a\n" +
+	")adiom/commands/connectors/v1/cosmos.proto\x12\x1cadiom.commands.connectors.v1\x1a\x1ccommandargs/v1/options.proto\x1a\x1egoogle/protobuf/duration.proto\x1a(adiom/commands/connectors/v1/mongo.proto\"\x8c\b\n" +
 	"\vCosmosFlags\x12B\n" +
 	"\x05mongo\x18\x01 \x01(\v2,.adiom.commands.connectors.v1.MongoBaseFlagsR\x05mongo\x12\xaa\x01\n" +
 	"\x1ccosmos_reader_max_namespaces\x18\x02 \x01(\x05Bi\x82\xb5\x18e\n" +
@@ -123,7 +131,9 @@ const file_adiom_commands_connectors_v1_cosmos_proto_rawDesc = "" +
 	"!cosmos_parallel_partition_workers\x18\x05 \x01(\x05B'\x82\xb5\x18#\n" +
 	"!cosmos-parallel-partition-workersR\x1ecosmosParallelPartitionWorkers\x12\xc1\x01\n" +
 	"\x1dcosmos_stream_deletes_enabled\x18\x06 \x01(\bB~\x82\xb5\x18z\n" +
-	"\x1dcosmos-stream-deletes-enabled\x12=If this cosmos instance supports deletes in the change stream2\x1aCosmos DB-specific OptionsR\x1acosmosStreamDeletesEnabled:<\x82\xb5\x188\n" +
+	"\x1dcosmos-stream-deletes-enabled\x12=If this cosmos instance supports deletes in the change stream2\x1aCosmos DB-specific OptionsR\x1acosmosStreamDeletesEnabled\x12u\n" +
+	"\x15per_namespace_streams\x18\a \x01(\bBA\x82\xb5\x18=\n" +
+	"\x15per-namespace-streams\x12$Each namespace has a separate streamR\x13perNamespaceStreams:<\x82\xb5\x188\n" +
 	"\bCosmosDB\",mongodb://cosmos-connection-string [options]BKZIgithub.com/adiom-data/dsync/gen/adiom/commands/connectors/v1;connectorsv1b\x06proto3"
 
 var (

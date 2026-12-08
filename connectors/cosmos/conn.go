@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +39,13 @@ type ConnectorSettings struct {
 	WitnessMongoConnString string
 }
 
+func (s ConnectorSettings) Validate() error {
+	if s.EmulateDeletes && (s.PerNamespaceStreams || s.FullDocumentKey) {
+		return errors.New("--cosmos-deletes-cdc cannot be combined with --per-namespace-streams or --full-document-key")
+	}
+	return nil
+}
+
 func setDefault[T comparable](field *T, defaultValue T) {
 	if *field == *new(T) {
 		*field = defaultValue
@@ -56,13 +64,15 @@ type conn struct {
 	forceDelete chan struct{} // Used for testing only
 }
 
-func encodeResumeToken(epoch int64, token []byte) ([]byte, error) {
+func encodeResumeToken(epoch int64, token []byte, perNamespace bool) ([]byte, error) {
 	return bson.Marshal(struct {
-		Epoch int64       `bson:"a"`
-		Token bson.Binary `bson:"b"`
+		Epoch        int64       `bson:"a"`
+		Token        bson.Binary `bson:"b"`
+		PerNamespace bool        `bson:"perNamespace,omitempty"`
 	}{
-		Epoch: epoch,
-		Token: bson.Binary{Data: token},
+		Epoch:        epoch,
+		Token:        bson.Binary{Data: token},
+		PerNamespace: perNamespace,
 	})
 }
 
@@ -100,6 +110,31 @@ func decodeResumeToken(input []byte) (int64, []byte, error) {
 	return epoch, token, nil
 }
 
+func (c *conn) decodeStreamCursor(cursor []byte) (int64, []byte, error) {
+	epoch, token, err := decodeResumeToken(cursor)
+	if err != nil {
+		return 0, nil, err
+	}
+	mode := bson.Raw(cursor).Lookup("perNamespace")
+	perNamespace := false // Older Cosmos cursors only supported grouped streams.
+	if !mode.IsZero() {
+		var ok bool
+		perNamespace, ok = mode.BooleanOK()
+		if !ok {
+			return 0, nil, fmt.Errorf("invalid stream mode in Cosmos resume cursor")
+		}
+	}
+	if perNamespace != c.connectorSettings.PerNamespaceStreams {
+		return 0, nil, fmt.Errorf("cannot change --per-namespace-streams when resuming a Cosmos flow; use the stream mode from the saved read plan")
+	}
+	return epoch, token, nil
+}
+
+func (c *conn) ValidateStreamCursor(cursor []byte) error {
+	_, _, err := c.decodeStreamCursor(cursor)
+	return err
+}
+
 // Missing namespace tokens intentionally fall back to the plan timestamp.
 // The epoch is validated by decodeResumeToken before reaching this helper.
 func resumeChangeStreamOptions(epoch int64, token bson.Raw) *moptions.ChangeStreamOptionsBuilder {
@@ -113,9 +148,25 @@ func resumeChangeStreamOptions(epoch int64, token bson.Raw) *moptions.ChangeStre
 
 // GeneratePlan implements adiomv1connect.ConnectorServiceHandler.
 func (c *conn) GeneratePlan(ctx context.Context, r *connect.Request[adiomv1.GeneratePlanRequest]) (*connect.Response[adiomv1.GeneratePlanResponse], error) {
+	if err := c.connectorSettings.Validate(); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	initialPartitions, err := mongoconn.NamespacePartitions(ctx, r.Msg.GetNamespaces(), c.client)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+
+	if c.connectorSettings.PerNamespaceStreams {
+		seen := make(map[string]bool, len(initialPartitions))
+		unique := initialPartitions[:0]
+		for _, partition := range initialPartitions {
+			namespace := partition.GetNamespace()
+			if !seen[namespace] {
+				seen[namespace] = true
+				unique = append(unique, partition)
+			}
+		}
+		initialPartitions = unique
 	}
 
 	if len(initialPartitions) > c.connectorSettings.MaxNumNamespaces {
@@ -170,6 +221,10 @@ func (c *conn) GeneratePlan(ctx context.Context, r *connect.Request[adiomv1.Gene
 		partitions = initialPartitions
 	}
 
+	if !r.Msg.GetUpdates() {
+		return connect.NewResponse(&adiomv1.GeneratePlanResponse{Partitions: partitions}), nil
+	}
+
 	tokenMap := NewTokenMap()
 
 	//create resume token for each task
@@ -196,38 +251,57 @@ func (c *conn) GeneratePlan(ctx context.Context, r *connect.Request[adiomv1.Gene
 	if cleanupErr != nil {
 		return nil, connect.NewError(connect.CodeInternal, cleanupErr)
 	}
-	slog.Debug(fmt.Sprintf("Read Plan Resume token map: %v", tokenMap.Map))
-	//serialize the resume token map
-	resumeToken, err := tokenMap.encodeMap()
+	epoch := time.Now().Unix()
+	var updatesPartitions []*adiomv1.UpdatesPartition
+	if c.connectorSettings.PerNamespaceStreams {
+		updatesPartitions, err = perNamespaceUpdatePartitions(nsTasks, tokenMap, epoch)
+	} else {
+		var cursor []byte
+		cursor, err = tokenMap.encodeCursor(epoch, false)
+		updatesPartitions = []*adiomv1.UpdatesPartition{{Namespaces: updatesNamespaces, Cursor: cursor}}
+	}
 	if err != nil {
-		slog.Error(fmt.Sprintf("Failed to serialize the resume token map: %v", err))
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	return connect.NewResponse(&adiomv1.GeneratePlanResponse{Partitions: partitions, UpdatesPartitions: updatesPartitions}), nil
+}
 
-	epoch := time.Now().Unix()
-	encodedResumeToken, err := encodeResumeToken(epoch, resumeToken)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to encode resume cursor: %w", err))
+func perNamespaceUpdatePartitions(namespaces []iface.Namespace, tokenMap *TokenMap, epoch int64) ([]*adiomv1.UpdatesPartition, error) {
+	partitions := make([]*adiomv1.UpdatesPartition, 0, len(namespaces))
+	for _, ns := range namespaces {
+		loc := iface.Location{Database: ns.Db, Collection: ns.Col}
+		namespaceTokens := NewTokenMap()
+		if token, err := tokenMap.GetToken(loc); err == nil {
+			namespaceTokens.AddToken(loc, token)
+		}
+		cursor, err := namespaceTokens.encodeCursor(epoch, true)
+		if err != nil {
+			return nil, err
+		}
+		partitions = append(partitions, &adiomv1.UpdatesPartition{
+			Namespaces: []string{ns.Db + "." + ns.Col},
+			Cursor:     cursor,
+		})
 	}
-
-	return connect.NewResponse(&adiomv1.GeneratePlanResponse{
-		Partitions:        partitions,
-		UpdatesPartitions: []*adiomv1.UpdatesPartition{{Namespaces: updatesNamespaces, Cursor: encodedResumeToken}},
-	}), nil
+	return partitions, nil
 }
 
 // GetInfo implements adiomv1connect.ConnectorServiceHandler.
 func (c *conn) GetInfo(ctx context.Context, r *connect.Request[adiomv1.GetInfoRequest]) (*connect.Response[adiomv1.GetInfoResponse], error) {
 	res, err := c.ConnectorServiceHandler.GetInfo(ctx, r)
+	if err != nil {
+		return nil, err
+	}
 	res.Msg.DbType = connectorDBType
 	res.Msg.Spec = connectorSpec
-	return res, err
+	res.Msg.Capabilities.Source.DefaultPlan = true
+	return res, nil
 }
 
 // StreamLSN implements adiomv1connect.ConnectorServiceHandler.
 func (c *conn) StreamLSN(ctx context.Context, r *connect.Request[adiomv1.StreamLSNRequest], s *connect.ServerStream[adiomv1.StreamLSNResponse]) error {
 	tokenMap := NewTokenMap()
-	readPlanStartAt, resumeToken, err := decodeResumeToken(r.Msg.GetCursor())
+	readPlanStartAt, resumeToken, err := c.decodeStreamCursor(r.Msg.GetCursor())
 	if err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
@@ -251,10 +325,10 @@ func (c *conn) StreamLSN(ctx context.Context, r *connect.Request[adiomv1.StreamL
 		namespaces = append(namespaces, ns)
 	}
 
-	var sendMutex sync.Mutex
 	var wg sync.WaitGroup
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	sender := streamCursorSender{tokens: tokenMap, epoch: readPlanStartAt, perNamespace: c.connectorSettings.PerNamespaceStreams}
 	errCh := make(chan error, len(namespaces))
 	reportError := func(err error) {
 		if err == nil || errors.Is(err, context.Canceled) {
@@ -289,23 +363,12 @@ func (c *conn) StreamLSN(ctx context.Context, r *connect.Request[adiomv1.StreamL
 				lsnTracker.IncrementLSN(ns)
 
 				if changeStream.RemainingBatchLength() == 0 {
-					tokenMap.AddToken(loc, changeStream.ResumeToken())
-					encodedToken, err := tokenMap.encodeMap()
-					if err != nil {
-						reportError(fmt.Errorf("failed to encode LSN token map: %w", err))
-						return
-					}
-					nextCursor, err := encodeResumeToken(readPlanStartAt, encodedToken)
-					if err != nil {
-						reportError(fmt.Errorf("failed to encode LSN cursor: %w", err))
-						return
-					}
-					sendMutex.Lock()
-					err = s.Send(&adiomv1.StreamLSNResponse{
-						Lsn:        uint64(lsnTracker.GetGlobalLSN()) + c.deletesCount.Load(),
-						NextCursor: nextCursor,
+					err := sender.send(streamCtx, loc, changeStream.ResumeToken(), func(cursor []byte) error {
+						return s.Send(&adiomv1.StreamLSNResponse{
+							Lsn:        uint64(lsnTracker.GetGlobalLSN()) + c.deletesCount.Load(),
+							NextCursor: cursor,
+						})
 					})
-					sendMutex.Unlock()
 					if err != nil {
 						reportError(fmt.Errorf("failed to send LSN update: %w", err))
 						return
@@ -327,52 +390,63 @@ func (c *conn) StreamLSN(ctx context.Context, r *connect.Request[adiomv1.StreamL
 	return nil
 }
 
-func convertChangeStreamEventToUpdate(change mongoconn.MongoUpdate) (*adiomv1.Update, error) {
-	//slog.Debug(fmt.Sprintf("Converting change stream event %v", change))
-
-	// get the id of the document that was changed
-	var idType bson.Type
-	var idVal []byte
+func convertChangeStreamEventToUpdate(change mongoconn.MongoUpdate, fullDocumentKey bool, shardKeyFields []string) (*adiomv1.Update, error) {
+	isDelete := change.OperationType == "delete"
+	keyFields := make(map[string]*adiomv1.BsonValue, len(change.DocumentKey))
 	for _, k := range change.DocumentKey {
-		if k.Key == "_id" {
-			var err error
-			idType, idVal, err = bson.MarshalValue(k.Value)
-			if err != nil {
-				return nil, fmt.Errorf("failed to marshal _id: %v", err)
-			}
-			break
+		if k.Key != "_id" && !fullDocumentKey {
+			continue
 		}
+		typ, value, err := bson.MarshalValue(k.Value)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal document key field %q: %w", k.Key, err)
+		}
+		keyFields[k.Key] = &adiomv1.BsonValue{Name: k.Key, Type: uint32(typ), Data: value}
 	}
-	if idVal == nil {
+	documentID := keyFields["_id"]
+	if documentID == nil {
 		return nil, fmt.Errorf("_id not found in documentKey")
 	}
 
-	if change.OperationType == "delete" {
-		return &adiomv1.Update{
-			Id: []*adiomv1.BsonValue{{
-				Data: idVal,
-				Type: uint32(idType),
-				Name: "_id",
-			}},
-			Type: adiomv1.UpdateType_UPDATE_TYPE_DELETE,
-		}, nil
+	// Update lookup may miss a document that was deleted before we read it.
+	if !isDelete && len(change.FullDocument) == 0 {
+		return nil, nil
 	}
-
-	// get the full state of the document after the change
-	if len(change.FullDocument) == 0 {
-		//TODO (AK, 6/2024): find a better way to report that we need to ignore this event
-		return nil, nil // no full document, nothing to do (probably got deleted before we got to the event in the change stream)
+	var id []*adiomv1.BsonValue
+	if fullDocumentKey {
+		for _, field := range shardKeyFields {
+			if key := keyFields[field]; key != nil {
+				id = append(id, key)
+				delete(keyFields, field)
+				continue
+			}
+			if isDelete {
+				return nil, fmt.Errorf("shard key field %q missing from Cosmos delete documentKey", field)
+			}
+			value, err := change.FullDocument.LookupErr(strings.Split(field, ".")...)
+			if err != nil {
+				return nil, fmt.Errorf("shard key field %q missing from Cosmos change event: %w", field, err)
+			}
+			id = append(id, &adiomv1.BsonValue{Name: field, Type: uint32(value.Type), Data: value.Value})
+		}
+		// Preserve BSON order for any remaining fields from the server, as MongoDB does.
+		for _, field := range change.DocumentKey {
+			if key := keyFields[field.Key]; key != nil && field.Key != "_id" {
+				id = append(id, key)
+			}
+		}
+		if keyFields["_id"] != nil {
+			id = append(id, documentID)
+		}
+	} else {
+		id = []*adiomv1.BsonValue{documentID}
 	}
-	update := &adiomv1.Update{
-		Id: []*adiomv1.BsonValue{{
-			Data: idVal,
-			Type: uint32(idType),
-			Name: "_id",
-		}},
-		Type: adiomv1.UpdateType_UPDATE_TYPE_UPDATE,
-		Data: change.FullDocument,
+	if isDelete {
+		return &adiomv1.Update{Id: id, Type: adiomv1.UpdateType_UPDATE_TYPE_DELETE}, nil
 	}
-	return update, nil
+	return &adiomv1.Update{
+		Id: id, Type: adiomv1.UpdateType_UPDATE_TYPE_UPDATE, Data: change.FullDocument,
+	}, nil
 }
 
 func checkForDeletes(ctx context.Context, client *mongo.Client, witnessClient *mongo.Client, namespaces []iface.Namespace) map[iface.Location][]*adiomv1.Update {
@@ -416,8 +490,11 @@ func checkForDeletes(ctx context.Context, client *mongo.Client, witnessClient *m
 
 // StreamUpdates implements adiomv1connect.ConnectorServiceHandler.
 func (c *conn) StreamUpdates(ctx context.Context, r *connect.Request[adiomv1.StreamUpdatesRequest], s *connect.ServerStream[adiomv1.StreamUpdatesResponse]) error {
+	if err := c.connectorSettings.Validate(); err != nil {
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	tokenMap := NewTokenMap()
-	readPlanStartAt, resumeToken, err := decodeResumeToken(r.Msg.GetCursor())
+	readPlanStartAt, resumeToken, err := c.decodeStreamCursor(r.Msg.GetCursor())
 	if err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
@@ -441,9 +518,9 @@ func (c *conn) StreamUpdates(ctx context.Context, r *connect.Request[adiomv1.Str
 		namespaces = append(namespaces, ns)
 	}
 
-	var sendMutex sync.Mutex
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	sender := streamCursorSender{tokens: tokenMap, epoch: readPlanStartAt, perNamespace: c.connectorSettings.PerNamespaceStreams}
 	errCh := make(chan error, len(namespaces)+1)
 	reportError := func(err error) {
 		if err == nil || errors.Is(err, context.Canceled) {
@@ -471,23 +548,13 @@ func (c *conn) StreamUpdates(ctx context.Context, r *connect.Request[adiomv1.Str
 				updatesMap := checkForDeletes(streamCtx, c.client, c.witnessMongoClient, nss)
 				for loc, updates := range updatesMap {
 					c.deletesCount.Add(uint64(len(updates)))
-					encodedToken, err := tokenMap.encodeMap()
-					if err != nil {
-						reportError(fmt.Errorf("failed to encode emulated-delete token map: %w", err))
-						return
-					}
-					nextCursor, err := encodeResumeToken(readPlanStartAt, encodedToken)
-					if err != nil {
-						reportError(fmt.Errorf("failed to encode emulated-delete cursor: %w", err))
-						return
-					}
-					sendMutex.Lock()
-					err = s.Send(&adiomv1.StreamUpdatesResponse{
-						Updates:    updates,
-						Namespace:  fmt.Sprintf("%v.%v", loc.Database, loc.Collection),
-						NextCursor: nextCursor,
+					err := sender.send(streamCtx, loc, nil, func(cursor []byte) error {
+						return s.Send(&adiomv1.StreamUpdatesResponse{
+							Updates:    updates,
+							Namespace:  fmt.Sprintf("%v.%v", loc.Database, loc.Collection),
+							NextCursor: cursor,
+						})
 					})
-					sendMutex.Unlock()
 					if err != nil {
 						if errors.Is(err, context.Canceled) {
 							return
@@ -519,6 +586,15 @@ func (c *conn) StreamUpdates(ctx context.Context, r *connect.Request[adiomv1.Str
 			defer wg.Done()
 			//get task location and retrieve resume token
 			loc := iface.Location{Database: ns.Db, Collection: ns.Col}
+			var shardKeyFields []string
+			if c.connectorSettings.FullDocumentKey {
+				var err error
+				shardKeyFields, err = getShardKeyFields(streamCtx, c.client.Database(ns.Db).Collection(ns.Col))
+				if err != nil {
+					reportError(err)
+					return
+				}
+			}
 			token, _ := tokenMap.GetToken(loc) // Missing tokens intentionally use the plan timestamp below.
 			opts := resumeChangeStreamOptions(readPlanStartAt, token)
 			changeStream, err := createChangeStream(streamCtx, c.client, loc, opts, c.connectorSettings.WithDelete)
@@ -537,8 +613,12 @@ func (c *conn) StreamUpdates(ctx context.Context, r *connect.Request[adiomv1.Str
 					continue
 				}
 
-				update, err := convertChangeStreamEventToUpdate(change)
+				update, err := convertChangeStreamEventToUpdate(change, c.connectorSettings.FullDocumentKey, shardKeyFields)
 				if err != nil {
+					if c.connectorSettings.FullDocumentKey {
+						reportError(fmt.Errorf("converting change event for %s.%s: %w", loc.Database, loc.Collection, err))
+						return
+					}
 					slog.Error(fmt.Sprintf("Failed to convert change stream event to data message: %v", err))
 					continue
 				}
@@ -549,24 +629,13 @@ func (c *conn) StreamUpdates(ctx context.Context, r *connect.Request[adiomv1.Str
 				updates = append(updates, update)
 
 				if changeStream.RemainingBatchLength() == 0 {
-					tokenMap.AddToken(loc, changeStream.ResumeToken())
-					encodedToken, err := tokenMap.encodeMap()
-					if err != nil {
-						reportError(fmt.Errorf("failed to encode update token map: %w", err))
-						return
-					}
-					nextCursor, err := encodeResumeToken(readPlanStartAt, encodedToken)
-					if err != nil {
-						reportError(fmt.Errorf("failed to encode update cursor: %w", err))
-						return
-					}
-					sendMutex.Lock()
-					err = s.Send(&adiomv1.StreamUpdatesResponse{
-						Updates:    updates,
-						Namespace:  fmt.Sprintf("%v.%v", ns.Db, ns.Col),
-						NextCursor: nextCursor,
+					err := sender.send(streamCtx, loc, changeStream.ResumeToken(), func(cursor []byte) error {
+						return s.Send(&adiomv1.StreamUpdatesResponse{
+							Updates:    updates,
+							Namespace:  fmt.Sprintf("%v.%v", ns.Db, ns.Col),
+							NextCursor: cursor,
+						})
 					})
-					sendMutex.Unlock()
 					if err != nil {
 						if errors.Is(err, context.Canceled) {
 							return

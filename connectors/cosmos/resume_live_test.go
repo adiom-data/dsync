@@ -27,7 +27,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// Opt-in: creates an isolated 400 RU/s Cosmos collection and removes its entire
+// Opt-in: creates isolated 400 RU/s Cosmos collections and removes their entire
 // test database afterward. Both connection strings are supplied only via env.
 func TestCosmosLivePartitionedResume(t *testing.T) {
 	uri, sinkURI := os.Getenv("COSMOS_RESUME_TEST_URI"), os.Getenv("COSMOS_RESUME_SINK_URI")
@@ -40,7 +40,9 @@ func TestCosmosLivePartitionedResume(t *testing.T) {
 		ConnectionString: uri, PingTimeout: 15 * time.Second, MaxPageSize: 2,
 	}}).(*conn)
 	t.Cleanup(source.Teardown)
-	sink, err := mongoconn.NewConn(mongoconn.ConnectorSettings{ConnectionString: sinkURI, PingTimeout: 15 * time.Second})
+	sink, err := mongoconn.NewConn(mongoconn.ConnectorSettings{
+		ConnectionString: sinkURI, PingTimeout: 15 * time.Second, FullDocumentKey: true,
+	})
 	require.NoError(t, err)
 	t.Cleanup(sink.(interface{ Teardown() }).Teardown)
 	sinkDBClient, err := mongo.Connect(options.Client().ApplyURI(sinkURI))
@@ -143,7 +145,7 @@ func TestCosmosLivePartitionedResume(t *testing.T) {
 	client := adiomv1connect.NewConnectorServiceClient(server.Client(), server.URL())
 	emptyMap, err := NewTokenMap().encodeMap()
 	require.NoError(t, err)
-	fallbackCursor, err := encodeResumeToken(epoch, emptyMap)
+	fallbackCursor, err := encodeResumeToken(epoch, emptyMap, false)
 	require.NoError(t, err)
 
 	for _, test := range []struct {
@@ -195,4 +197,95 @@ func TestCosmosLivePartitionedResume(t *testing.T) {
 			t.Log("StreamUpdates reached MongoDB and StreamLSN emitted progress")
 		})
 	}
+
+	t.Run("per_namespace_full_key", func(t *testing.T) {
+		const secondCollection = "partitioned_second"
+		require.NoError(t, database.RunCommand(ctx, bson.D{
+			{Key: "customAction", Value: "CreateCollection"},
+			{Key: "collection", Value: secondCollection},
+			{Key: "shardKey", Value: "partitionKey"},
+			{Key: "offerThroughput", Value: 400},
+		}).Err())
+
+		settings := source.connectorSettings
+		settings.FullDocumentKey = true
+		settings.PerNamespaceStreams = true
+		partitionedSource := NewConn(settings).(*conn)
+		t.Cleanup(partitionedSource.Teardown)
+		_, handler := adiomv1connect.NewConnectorServiceHandler(partitionedSource)
+		server, err := memhttp.New(handler)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
+		client := adiomv1connect.NewConnectorServiceClient(server.Client(), server.URL())
+
+		namespaces := []string{namespace, databaseName + "." + secondCollection}
+		plan, err := client.GeneratePlan(ctx, connect.NewRequest(&adiomv1.GeneratePlanRequest{
+			Namespaces: namespaces, Updates: true,
+		}))
+		require.NoError(t, err)
+		require.Len(t, plan.Msg.GetUpdatesPartitions(), 2)
+
+		readMarker := func(namespace string, cursor []byte, id, expectedValue string) []byte {
+			t.Helper()
+			streamCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			stream, err := client.StreamUpdates(streamCtx, connect.NewRequest(&adiomv1.StreamUpdatesRequest{
+				Namespaces: []string{namespace}, Cursor: cursor, Type: adiomv1.DataType_DATA_TYPE_MONGO_BSON,
+			}))
+			require.NoError(t, err)
+			defer stream.Close()
+			for stream.Receive() {
+				batch := stream.Msg()
+				require.Equal(t, namespace, batch.GetNamespace())
+				for _, update := range batch.GetUpdates() {
+					doc := bson.Raw(update.GetData())
+					if doc.Lookup("_id").StringValue() != id || doc.Lookup("value").StringValue() != expectedValue {
+						continue
+					}
+					key := update.GetId()
+					require.Len(t, key, 2)
+					require.Equal(t, "partitionKey", key[0].GetName())
+					require.Equal(t, "tenant", (bson.RawValue{Type: bson.Type(key[0].GetType()), Value: key[0].GetData()}).StringValue())
+					require.Equal(t, "_id", key[1].GetName())
+					require.Equal(t, id, (bson.RawValue{Type: bson.Type(key[1].GetType()), Value: key[1].GetData()}).StringValue())
+					_, err := sink.WriteUpdates(streamCtx, connect.NewRequest(&adiomv1.WriteUpdatesRequest{
+						Namespace: namespace, Updates: []*adiomv1.Update{update}, Type: adiomv1.DataType_DATA_TYPE_MONGO_BSON,
+					}))
+					require.NoError(t, err)
+					require.NotEmpty(t, batch.GetNextCursor())
+					return batch.GetNextCursor()
+				}
+			}
+			t.Fatalf("did not receive %s with value %s for %s: %v", id, expectedValue, namespace, stream.Err())
+			return nil
+		}
+
+		for i, name := range []string{collectionName, secondCollection} {
+			partition := plan.Msg.GetUpdatesPartitions()[i]
+			require.Equal(t, []string{namespaces[i]}, partition.GetNamespaces())
+			loc := iface.Location{Database: databaseName, Collection: name}
+			_, encodedTokens, err := decodeResumeToken(partition.GetCursor())
+			require.NoError(t, err)
+			tokens := NewTokenMap()
+			require.NoError(t, tokens.decodeMap(encodedTokens))
+			require.Len(t, tokens.Map, 1)
+			token, err := tokens.GetToken(loc)
+			require.NoError(t, err)
+			require.NotEmpty(t, token)
+
+			collection := database.Collection(name)
+			id := "per-namespace-marker"
+			filter := bson.M{"_id": id, "partitionKey": "tenant"}
+			_, err = collection.InsertOne(ctx, bson.M{"_id": id, "partitionKey": "tenant", "value": "inserted"})
+			require.NoError(t, err)
+			cursor := readMarker(namespaces[i], partition.GetCursor(), id, "inserted")
+			_, err = collection.UpdateOne(ctx, filter, bson.M{"$set": bson.M{"value": "updated"}})
+			require.NoError(t, err)
+			readMarker(namespaces[i], cursor, id, "updated")
+			var document bson.M
+			require.NoError(t, sinkDBClient.Database(databaseName).Collection(name).FindOne(ctx, filter).Decode(&document))
+			require.Equal(t, "updated", document["value"])
+			t.Logf("Streamed and resumed %s with full document keys", name)
+		}
+	})
 }

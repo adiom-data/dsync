@@ -353,7 +353,11 @@ func GetRegisteredConnectors() []RegisteredConnector {
 					if err != nil {
 						return nil, err
 					}
-					return cosmos.NewConn(cosmosSettingsFromFlags(flags, args[0], as)), nil
+					settings := cosmosSettingsFromFlags(flags, args[0], as)
+					if err := settings.Validate(); err != nil {
+						return nil, err
+					}
+					return cosmos.NewConn(settings), nil
 				})(args, as)
 			},
 		},
@@ -754,6 +758,7 @@ func cosmosSettingsFromFlags(f *connectorsv1.CosmosFlags, connString string, as 
 		NumParallelPartitionWorkers: int(f.CosmosParallelPartitionWorkers),
 		WithDelete:                  f.CosmosStreamDeletesEnabled,
 	}
+	s.PerNamespaceStreams = f.GetPerNamespaceStreams()
 	if as.BaseThreadCount != 0 && s.NumParallelPartitionWorkers == 0 {
 		s.NumParallelPartitionWorkers = as.BaseThreadCount / 2
 	}

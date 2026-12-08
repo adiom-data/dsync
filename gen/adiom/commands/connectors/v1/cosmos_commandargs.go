@@ -66,6 +66,10 @@ func CosmosFlagsCommandFlags() []cli.Flag {
 			Usage:    "If this cosmos instance supports deletes in the change stream",
 			Category: "Cosmos DB-specific Options",
 		},
+		&cli.BoolFlag{
+			Name:  "per-namespace-streams",
+			Usage: "Each namespace has a separate stream",
+		},
 	}
 }
 
@@ -86,6 +90,7 @@ func ParseCosmosFlags(c *cli.Context) (*CosmosFlags, error) {
 	cfg.CosmosDeleteInterval = durationpb.New(c.Duration("cosmos-delete-interval"))
 	cfg.CosmosParallelPartitionWorkers = int32(c.Int("cosmos-parallel-partition-workers"))
 	cfg.CosmosStreamDeletesEnabled = c.Bool("cosmos-stream-deletes-enabled")
+	cfg.PerNamespaceStreams = c.Bool("per-namespace-streams")
 	return cfg, nil
 }
 
