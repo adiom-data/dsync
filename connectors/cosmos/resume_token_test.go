@@ -8,6 +8,8 @@ package cosmos
 
 import (
 	"context"
+	"errors"
+
 	"math"
 	"testing"
 
@@ -25,7 +27,7 @@ func TestResumeCursorEmptyTokenMapRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, encodedMap)
 
-	cursor, err := encodeResumeToken(1234, encodedMap)
+	cursor, err := encodeResumeToken(1234, encodedMap, false)
 	require.NoError(t, err)
 
 	epoch, decodedMap, err := decodeResumeToken(cursor)
@@ -37,6 +39,60 @@ func TestResumeCursorEmptyTokenMapRoundTrip(t *testing.T) {
 	result := NewTokenMap()
 	require.NoError(t, result.decodeMap(decodedMap))
 	require.Empty(t, result.Map)
+}
+
+func TestResumeCursorRejectsStreamModeSwitch(t *testing.T) {
+	grouped, err := encodeResumeToken(1234, nil, false)
+	require.NoError(t, err)
+	require.True(t, bson.Raw(grouped).Lookup("perNamespace").IsZero(), "legacy grouped cursors have no mode field")
+	perNamespace, err := encodeResumeToken(1234, nil, true)
+	require.NoError(t, err)
+
+	groupedConnector := &conn{}
+	namespaceConnector := &conn{}
+	namespaceConnector.connectorSettings.PerNamespaceStreams = true
+	require.NoError(t, groupedConnector.ValidateStreamCursor(grouped))
+	require.NoError(t, namespaceConnector.ValidateStreamCursor(perNamespace))
+	require.ErrorContains(t, groupedConnector.ValidateStreamCursor(perNamespace), "cannot change --per-namespace-streams")
+	require.ErrorContains(t, namespaceConnector.ValidateStreamCursor(grouped), "cannot change --per-namespace-streams")
+}
+
+func TestStreamCursorSenderPublishesInSendOrder(t *testing.T) {
+	ctx := context.Background()
+	first := iface.Location{Database: "db", Collection: "first"}
+	second := iface.Location{Database: "db", Collection: "second"}
+	firstToken := mustMarshalBSON(t, bson.D{{Key: "_data", Value: "first"}})
+	secondToken := mustMarshalBSON(t, bson.D{{Key: "_data", Value: "second"}})
+	sender := streamCursorSender{tokens: NewTokenMap(), epoch: 1234}
+
+	checkCursor := func(cursor []byte, expected map[iface.Location]bson.Raw) {
+		t.Helper()
+		if sender.mu.TryLock() {
+			sender.mu.Unlock()
+			t.Error("cursor publication must hold the lock through send")
+		}
+		connector := &conn{}
+		epoch, token, err := connector.decodeStreamCursor(cursor)
+		require.NoError(t, err)
+		require.Equal(t, int64(1234), epoch)
+		decoded := NewTokenMap()
+		require.NoError(t, decoded.decodeMap(token))
+		require.Equal(t, expected, decoded.Map)
+	}
+
+	require.NoError(t, sender.send(ctx, first, firstToken, func(cursor []byte) error {
+		checkCursor(cursor, map[iface.Location]bson.Raw{first: firstToken})
+		return nil
+	}))
+	sendErr := errors.New("could not send second batch")
+	require.ErrorIs(t, sender.send(ctx, second, secondToken, func(cursor []byte) error {
+		checkCursor(cursor, map[iface.Location]bson.Raw{first: firstToken, second: secondToken})
+		return sendErr
+	}), sendErr)
+	require.ErrorIs(t, sender.send(ctx, first, nil, func([]byte) error {
+		t.Error("a later response must not publish the failed batch's cursor")
+		return nil
+	}), context.Canceled)
 }
 
 func TestDecodeResumeTokenRejectsMalformedInput(t *testing.T) {
@@ -92,7 +148,7 @@ func TestResumeChangeStreamOptions(t *testing.T) {
 			}
 			encodedMap, err := tokens.encodeMap()
 			require.NoError(t, err)
-			cursor, err := encodeResumeToken(1234, encodedMap)
+			cursor, err := encodeResumeToken(1234, encodedMap, false)
 			require.NoError(t, err)
 			epoch, decodedMap, err := decodeResumeToken(cursor)
 			require.NoError(t, err)
@@ -152,7 +208,7 @@ func TestDecodeResumeTokenAcceptsLegacyNullEmptyMap(t *testing.T) {
 }
 
 func TestTokenMapRejectsMalformedEncoding(t *testing.T) {
-	cursor, err := encodeResumeToken(1234, []byte("not a gob token map"))
+	cursor, err := encodeResumeToken(1234, []byte("not a gob token map"), false)
 	require.NoError(t, err)
 
 	_, encodedMap, err := decodeResumeToken(cursor)
@@ -166,20 +222,20 @@ func TestShardKeyDefinitionAndDummyFilters(t *testing.T) {
 		{Key: "id", Value: "collectionRid"},
 		{Key: "shardKeyDefinition", Value: bson.D{
 			{Key: "partitionKey", Value: "Hash"},
-			{Key: "tenant", Value: "Hash"},
+			{Key: "tenant.region", Value: "Hash"},
 			{Key: "_id", Value: "Hash"},
 		}},
 	})
 
 	fields, err := extractShardKeyFields(collectionInfo)
 	require.NoError(t, err)
-	require.Equal(t, []string{"partitionKey", "tenant"}, fields)
+	require.Equal(t, []string{"partitionKey", "tenant.region", "_id"}, fields)
 
 	document := makeDummyDocument(fields)
-	require.Equal(t, bson.M{"partitionKey": "", "tenant": ""}, document)
+	require.Equal(t, bson.M{"partitionKey": "", "tenant": bson.M{"region": ""}}, document)
 
-	filter := makeDummyDeleteFilter("dummy-id", document, fields)
-	require.Equal(t, bson.M{"_id": "dummy-id", "partitionKey": "", "tenant": ""}, filter)
+	filter := makeDummyDeleteFilter("dummy-id", fields)
+	require.Equal(t, bson.M{"_id": "dummy-id", "partitionKey": "", "tenant.region": ""}, filter)
 }
 
 func TestTokenMapRoundTrip(t *testing.T) {

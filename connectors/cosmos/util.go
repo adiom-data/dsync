@@ -64,15 +64,7 @@ func getLatestResumeToken(ctx context.Context, client *mongo.Client, location if
 	// we need ANY event to get the resume token that we can use to extract the cluster time
 	col := client.Database(location.Database).Collection(location.Collection)
 
-	cmdResult := client.Database(location.Database).RunCommand(ctx, bson.D{{"customAction", "GetCollection"}, {"collection", location.Collection}})
-	if cmdResult.Err() != nil {
-		return nil, fmt.Errorf("Error retrieving possible shardKeyDefinition %v", cmdResult.Err())
-	}
-	var collectionInfo bson.Raw
-	if err := cmdResult.Decode(&collectionInfo); err != nil {
-		return nil, fmt.Errorf("error decoding possible shardKeyDefinition: %w", err)
-	}
-	shardKeyFields, err := extractShardKeyFields(collectionInfo)
+	shardKeyFields, err := getShardKeyFields(ctx, col)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +80,7 @@ func getLatestResumeToken(ctx context.Context, client *mongo.Client, location if
 		return nil, fmt.Errorf("failed to insert dummy record: %w", err)
 	}
 
-	deleteFilter := makeDummyDeleteFilter(result.InsertedID, dummyInsertFilter, shardKeyFields)
+	deleteFilter := makeDummyDeleteFilter(result.InsertedID, shardKeyFields)
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
@@ -121,6 +113,15 @@ func getLatestResumeToken(ctx context.Context, client *mongo.Client, location if
 	return resumeToken, nil
 }
 
+func getShardKeyFields(ctx context.Context, collection *mongo.Collection) ([]string, error) {
+	var info bson.Raw
+	err := collection.Database().RunCommand(ctx, bson.D{{"customAction", "GetCollection"}, {"collection", collection.Name()}}).Decode(&info)
+	if err != nil {
+		return nil, fmt.Errorf("getting shard key for %s.%s: %w", collection.Database().Name(), collection.Name(), err)
+	}
+	return extractShardKeyFields(info)
+}
+
 func extractShardKeyFields(collectionInfo bson.Raw) ([]string, error) {
 	value, err := collectionInfo.LookupErr("shardKeyDefinition")
 	if err != nil {
@@ -137,26 +138,41 @@ func extractShardKeyFields(collectionInfo bson.Raw) ([]string, error) {
 	}
 	fields := make([]string, 0, len(elements))
 	for _, element := range elements {
-		if element.Key() != "_id" {
-			fields = append(fields, element.Key())
-		}
+		fields = append(fields, element.Key())
 	}
 	return fields, nil
 }
 
+const dummyShardKeyValue = ""
+
 func makeDummyDocument(shardKeyFields []string) bson.M {
 	document := make(bson.M, len(shardKeyFields))
 	for _, field := range shardKeyFields {
-		document[field] = ""
+		if field == "_id" {
+			continue // InsertOne supplies the dummy document's _id.
+		}
+		path := strings.Split(field, ".")
+		parent := document
+		for _, part := range path[:len(path)-1] {
+			child, ok := parent[part].(bson.M)
+			if !ok {
+				child = bson.M{}
+				parent[part] = child
+			}
+			parent = child
+		}
+		parent[path[len(path)-1]] = dummyShardKeyValue
 	}
 	return document
 }
 
-func makeDummyDeleteFilter(id interface{}, document bson.M, shardKeyFields []string) bson.M {
+func makeDummyDeleteFilter(id interface{}, shardKeyFields []string) bson.M {
 	filter := make(bson.M, len(shardKeyFields)+1)
 	filter["_id"] = id
 	for _, field := range shardKeyFields {
-		filter[field] = document[field]
+		if field != "_id" {
+			filter[field] = dummyShardKeyValue
+		}
 	}
 	return filter
 }

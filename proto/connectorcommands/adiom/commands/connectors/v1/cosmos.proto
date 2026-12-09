@@ -37,4 +37,8 @@ message CosmosFlags {
     usage: "If this cosmos instance supports deletes in the change stream"
     category: "Cosmos DB-specific Options"
   }];
+  bool per_namespace_streams = 7 [(commandargs.v1.flag) = {
+    name: "per-namespace-streams"
+    usage: "Each namespace has a separate stream"
+  }];
 }

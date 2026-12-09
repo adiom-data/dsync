@@ -8,6 +8,7 @@ package cosmos
 
 import (
 	"bytes"
+	"context"
 	"encoding/gob"
 	"fmt"
 	"io"
@@ -43,6 +44,44 @@ func (tm *TokenMap) GetToken(key iface.Location) (bson.Raw, error) {
 		return nil, fmt.Errorf("token not found for key: %v", key)
 	}
 	return token, nil
+}
+
+func (tm *TokenMap) encodeCursor(epoch int64, perNamespace bool) ([]byte, error) {
+	token, err := tm.encodeMap()
+	if err != nil {
+		return nil, err
+	}
+	return encodeResumeToken(epoch, token, perNamespace)
+}
+
+type streamCursorSender struct {
+	mu           sync.Mutex
+	tokens       *TokenMap
+	epoch        int64
+	perNamespace bool
+	failed       bool
+}
+
+// Serialize cursor advancement with sending so a response cannot checkpoint an
+// unsent batch from another namespace. A failed send ends cursor publication.
+func (s *streamCursorSender) send(ctx context.Context, loc iface.Location, token bson.Raw, send func([]byte) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failed {
+		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if token != nil {
+		s.tokens.AddToken(loc, token)
+	}
+	cursor, err := s.tokens.encodeCursor(s.epoch, s.perNamespace)
+	if err == nil {
+		err = send(cursor)
+	}
+	s.failed = err != nil
+	return err
 }
 
 // atomic serialization to byte array

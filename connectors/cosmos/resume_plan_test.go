@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	mongoconn "github.com/adiom-data/dsync/connectors/mongo"
 	adiomv1 "github.com/adiom-data/dsync/gen/adiom/v1"
 	"github.com/adiom-data/dsync/protocol/iface"
 	"github.com/stretchr/testify/require"
@@ -113,5 +114,42 @@ func TestGeneratePlanCleanupFailureIsFatal(t *testing.T) {
 				require.Empty(t, tokens.Map)
 			}
 		})
+	}
+}
+
+func TestPerNamespacePlanCursors(t *testing.T) {
+	namespaces := []iface.Namespace{{Db: "db", Col: "first"}, {Db: "db", Col: "second"}, {Db: "db", Col: "third"}}
+	tokens := NewTokenMap()
+	first := mustMarshalBSON(t, bson.D{{Key: "_data", Value: "first"}})
+	third := mustMarshalBSON(t, bson.D{{Key: "_data", Value: "third"}})
+	tokens.AddToken(iface.Location{Database: "db", Collection: "first"}, first)
+	tokens.AddToken(iface.Location{Database: "db", Collection: "third"}, third)
+	partitions, err := perNamespaceUpdatePartitions(namespaces, tokens, 123)
+	require.NoError(t, err)
+	require.Len(t, partitions, 3)
+	for i, expectedToken := range []bson.Raw{first, nil, third} {
+		namespace := namespaces[i]
+		require.Equal(t, []string{"db." + namespace.Col}, partitions[i].GetNamespaces())
+		epoch, encodedTokens, err := decodeResumeToken(partitions[i].GetCursor())
+		require.NoError(t, err)
+		require.Equal(t, int64(123), epoch)
+		decoded := NewTokenMap()
+		require.NoError(t, decoded.decodeMap(encodedTokens))
+		if expectedToken == nil {
+			require.Empty(t, decoded.Map, "missing token falls back to the plan timestamp")
+		} else {
+			require.Equal(t, map[iface.Location]bson.Raw{{Database: "db", Collection: namespace.Col}: expectedToken}, decoded.Map)
+		}
+	}
+}
+
+func TestCosmosDeleteEmulationIncompatibleOptions(t *testing.T) {
+	for _, settings := range []mongoconn.ConnectorSettings{
+		{PerNamespaceStreams: true}, {FullDocumentKey: true}, {PerNamespaceStreams: true, FullDocumentKey: true},
+	} {
+		config := ConnectorSettings{ConnectorSettings: settings, WithDelete: true}
+		require.NoError(t, config.Validate(), "native change-stream deletes are compatible")
+		config.EmulateDeletes = true
+		require.ErrorContains(t, config.Validate(), "--cosmos-deletes-cdc cannot be combined")
 	}
 }

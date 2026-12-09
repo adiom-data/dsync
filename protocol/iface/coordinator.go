@@ -53,9 +53,10 @@ type ConnectorDetails struct {
 
 // Abstraction for the read plan
 type ConnectorReadPlan struct {
-	Tasks          []ReadPlanTask
-	CdcResumeToken []byte // for cdc - we could generalize it as a task and the whole sequence as a DAG or something similar
-	CreatedAtEpoch int64  // real plan at this epoch time - used as a fallback for change stream creation
+	Tasks                  []ReadPlanTask
+	CdcResumeToken         []byte
+	CdcPartitionNamespaces [][]string // Stream namespaces in the same order as the checkpoint cursors.
+	CreatedAtEpoch         int64      // real plan at this epoch time - used as a fallback for change stream creation
 }
 
 type ReadPlanTask struct {

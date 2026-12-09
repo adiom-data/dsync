@@ -15,7 +15,6 @@ import (
 	"hash"
 	"log/slog"
 	"math"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -303,17 +302,20 @@ func (c *connector) RequestCreateReadPlan(flowId iface.FlowID, options iface.Con
 			return
 		}
 
-		if options.Mode != iface.SyncModeInitialSync && len(resp.Msg.GetUpdatesPartitions()) > 0 {
-			if len(resp.Msg.GetUpdatesPartitions()) > 1 {
-				if os.Getenv("DSYNC_DEBUG") == "true" {
-					slog.Error("Multiple stream partitions not currently supported. Proceeding anyway with one of them.", "count", len(resp.Msg.GetUpdatesPartitions()))
-				} else {
-					slog.Error("Multiple stream partitions not currently supported. Set env DSYNC_DEBUG=true to ignore and use the first.", "count", len(resp.Msg.GetUpdatesPartitions()))
-					_ = c.coord.PostReadPlanningResult(flowId, c.id, iface.ConnectorReadPlanResult{Success: false, Error: fmt.Errorf("multiple stream partitions not currently supported")})
-					return
-				}
+		var streamNamespaces [][]string
+		var resumeToken []byte
+		if updates := resp.Msg.GetUpdatesPartitions(); options.Mode != iface.SyncModeInitialSync && len(updates) > 0 {
+			cursors := make([][]byte, len(updates))
+			streamNamespaces = make([][]string, len(updates))
+			for i, partition := range updates {
+				cursors[i] = partition.GetCursor()
+				streamNamespaces[i] = partition.GetNamespaces()
 			}
-			c.resumeToken = resp.Msg.GetUpdatesPartitions()[0].GetCursor()
+			resumeToken, err = encodeStreamCursors(cursors)
+			if err != nil {
+				_ = c.coord.PostReadPlanningResult(flowId, c.id, iface.ConnectorReadPlanResult{Error: err})
+				return
+			}
 		}
 
 		curID := 0
@@ -332,7 +334,9 @@ func (c *connector) RequestCreateReadPlan(flowId iface.FlowID, options iface.Con
 				tasks = append(tasks, task)
 			}
 		}
-		plan := iface.ConnectorReadPlan{Tasks: tasks, CdcResumeToken: c.resumeToken}
+		plan := iface.ConnectorReadPlan{
+			Tasks: tasks, CdcResumeToken: resumeToken, CdcPartitionNamespaces: streamNamespaces,
+		}
 
 		err = c.coord.PostReadPlanningResult(flowId, c.id, iface.ConnectorReadPlanResult{ReadPlan: plan, Success: true})
 		if err != nil {
@@ -403,9 +407,6 @@ func (c *connector) StartReadToChannel(flowId iface.FlowID, options iface.Connec
 	// We'll do namespace mappings on the read side for now, so ensure we have the mapping ready
 	namespaces, _ := c.parseNamespaceOptionAndUpdateMap(options.Namespace)
 
-	c.flowCtx, c.flowCancelFunc = context.WithCancel(c.ctx)
-	c.flowID = flowId
-
 	tasks := readPlan.Tasks
 	slog.Info(fmt.Sprintf("number of tasks: %d", len(tasks)))
 
@@ -427,6 +428,25 @@ func (c *connector) StartReadToChannel(flowId iface.FlowID, options iface.Connec
 		}
 	}
 
+	streamNamespaces := readPlan.CdcPartitionNamespaces
+	if len(streamNamespaces) == 0 || (len(streamNamespaces) == 1 && len(streamNamespaces[0]) == 0) {
+		streamNamespaces = [][]string{streamUpdatesNamespaces}
+	}
+	streamCursors, err := decodeStreamCursors(readPlan.CdcResumeToken, len(streamNamespaces))
+	if err != nil {
+		return err
+	}
+	if validator, ok := c.maybeOptimizedImpl.(interface{ ValidateStreamCursor([]byte) error }); ok && options.Mode != iface.SyncModeInitialSync {
+		for _, cursor := range streamCursors {
+			if err := validator.ValidateStreamCursor(cursor); err != nil {
+				return err
+			}
+		}
+	}
+
+	c.flowCtx, c.flowCancelFunc = context.WithCancel(c.ctx)
+	c.flowID = flowId
+
 	// reset doc counts for all namespaces to actual for more accurate progress reporting
 	progressResetChan := make(chan struct{})
 	c.progressTracker.RestoreProgressDetails(tasks)
@@ -445,7 +465,6 @@ func (c *connector) StartReadToChannel(flowId iface.FlowID, options iface.Connec
 		return errors.New("no tasks to copy")
 	}
 	c.resumeToken = readPlan.CdcResumeToken
-	initialResumeToken := c.resumeToken
 
 	slog.Debug(fmt.Sprintf("StartReadToChannel Tasks: %+v", tasks))
 
@@ -499,33 +518,40 @@ func (c *connector) StartReadToChannel(flowId iface.FlowID, options iface.Connec
 		}
 	}()
 
-	// kick off LSN tracking
-	// TODO (AK, 6/2024): implement this proper - this is a very BAD, bad placeholder.
+	// Track progress across all source partitions while the initial copy runs.
 	go func() {
 		defer close(lsnDone)
 		if options.Mode == iface.SyncModeInitialSync {
 			return
 		}
-		slog.Info(fmt.Sprintf("Connector %s is starting to track LSN for flow %s", c.id, flowId))
-		res, err := c.impl.StreamLSN(c.flowCtx, connect.NewRequest(&adiomv1.StreamLSNRequest{
-			Namespaces: streamUpdatesNamespaces,
-			Cursor:     initialResumeToken,
-		}))
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				slog.Error(fmt.Sprintf("LSN tracker: Failed to open change stream: %v", err))
-			}
-			return
+		var totalLSN atomic.Uint64
+		var workers sync.WaitGroup
+		for i, namespaces := range streamNamespaces {
+			workers.Go(func() {
+				res, err := c.impl.StreamLSN(c.flowCtx, connect.NewRequest(&adiomv1.StreamLSNRequest{
+					Namespaces: namespaces,
+					Cursor:     streamCursors[i],
+				}))
+				if err != nil {
+					if !errors.Is(err, context.Canceled) {
+						slog.Error(fmt.Sprintf("LSN tracker: Failed to open change stream: %v", err))
+					}
+					return
+				}
+				defer res.Close()
+				var lastLSN uint64
+				for res.Receive() {
+					if lsn := res.Msg().GetLsn(); lsn > lastLSN {
+						c.progressTracker.UpdateWriteLSN(int64(totalLSN.Add(lsn - lastLSN)))
+						lastLSN = lsn
+					}
+				}
+				if err := res.Err(); err != nil && !errors.Is(err, context.Canceled) {
+					slog.Error(fmt.Sprintf("Failed during lsn stream: %v", err))
+				}
+			})
 		}
-		defer res.Close()
-		for res.Receive() {
-			c.progressTracker.UpdateWriteLSN(int64(res.Msg().Lsn))
-		}
-		if res.Err() != nil {
-			if !errors.Is(res.Err(), context.Canceled) {
-				slog.Error(fmt.Sprintf("Failed during lsn stream: %v", res.Err()))
-			}
-		}
+		workers.Wait()
 	}()
 
 	var initialSyncFailed atomic.Bool
@@ -751,27 +777,10 @@ func (c *connector) StartReadToChannel(flowId iface.FlowID, options iface.Connec
 		}()
 
 		var lsn int64
-
-		slog.Info(fmt.Sprintf("Connector %s is starting to read change stream for flow %s", c.id, flowId))
-		slog.Debug(fmt.Sprintf("Connector %s change stream start@ %v", c.id, initialResumeToken))
-
-		res, err := c.impl.StreamUpdates(c.flowCtx, connect.NewRequest(&adiomv1.StreamUpdatesRequest{
-			Namespaces: streamUpdatesNamespaces,
-			Type:       c.settings.SourceDataType,
-			Cursor:     initialResumeToken,
-		}))
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				slog.Error(fmt.Sprintf("Failed to stream updates: %v", err))
-				c.coord.NotifyError(fmt.Errorf("stream updates failed: %w", err))
-				c.flowCancelFunc()
-			}
-			return
-		}
-		c.progressTracker.CDCActive()
-
-		for res.Receive() {
-			msg := res.Msg()
+		slog.Info(fmt.Sprintf("Connector %s is starting to read change streams for flow %s", c.id, flowId))
+		checkpointCursors := slices.Clone(streamCursors)
+		for batch := range c.readUpdateStreams(streamNamespaces, streamCursors) {
+			msg := batch.response
 			destinationNamespace := c.mapNamespace(msg.GetNamespace())
 
 			updates := msg.GetUpdates()
@@ -878,20 +887,18 @@ func (c *connector) StartReadToChannel(flowId iface.FlowID, options iface.Connec
 			}
 
 			if msg.GetNextCursor() != nil {
-				// update the last seen resume token
+				checkpointCursors[batch.partition] = msg.GetNextCursor()
+				resumeToken, err := encodeStreamCursors(checkpointCursors)
+				if err != nil {
+					c.failUpdateStream(err)
+					continue
+				}
 				c.resumeTokenMutex.Lock()
-				c.resumeToken = msg.GetNextCursor()
+				c.resumeToken = resumeToken
 				c.resumeTokenMutex.Unlock()
 			}
 
 			c.progressTracker.UpdateChangeStreamLastTime(msg.GetTime().AsTime())
-		}
-		if res.Err() != nil {
-			if !errors.Is(res.Err(), context.Canceled) {
-				slog.Error(fmt.Sprintf("Failed during stream updates: %v", res.Err()))
-				c.coord.NotifyError(fmt.Errorf("stream updates failed: %w", res.Err()))
-				c.flowCancelFunc()
-			}
 		}
 	}()
 
