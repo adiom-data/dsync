@@ -12,7 +12,10 @@ import (
 	"log/slog"
 	"sync"
 
+	mongoconn "github.com/adiom-data/dsync/connectors/mongo"
+	adiomv1 "github.com/adiom-data/dsync/gen/adiom/v1"
 	"github.com/adiom-data/dsync/protocol/iface"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"golang.org/x/exp/rand"
 )
@@ -24,23 +27,72 @@ var (
 	ExcludedSystemCollPattern = "^system[.]"
 )
 
-// function to shuffle the tasks
-func shuffleTasks(tasks []iface.ReadPlanTask) {
-	for i := range tasks {
-		j := rand.Intn(i + 1)
-		tasks[i], tasks[j] = tasks[j], tasks[i]
-	}
-}
-
 type planner struct {
 	Ctx      context.Context
 	Client   *mongo.Client
 	settings ConnectorSettings
 }
 
+func (p *planner) initialPartitions(nsTasks []iface.Namespace) ([]*adiomv1.Partition, error) {
+	var partitions []*adiomv1.Partition
+	var automatic []iface.Namespace
+	for _, ns := range nsTasks {
+		name := nsToString(ns)
+		rule, ok := p.settings.Partitioning.Namespaces[name]
+		if !ok {
+			rule = p.settings.Partitioning.Default
+		}
+		if rule.Strategy != "fixed" {
+			automatic = append(automatic, ns)
+			continue
+		}
+		bounds, err := rule.bounds()
+		if err != nil {
+			return nil, err
+		}
+		// A zero BSON value denotes an unbounded end of the range.
+		var low bson.RawValue
+		for _, high := range append(bounds, bson.RawValue{}) {
+			partitions = append(partitions, &adiomv1.Partition{
+				Namespace: name,
+				Cursor:    mongoconn.EncodeHalfOpenCursor(low, high),
+			})
+			low = high
+		}
+	}
+	partitionedTasks, err := p.partitionTasksIfNecessary(automatic)
+	if err != nil {
+		return nil, err
+	}
+
+	// TODO: clean up read plan task usage
+	for _, task := range partitionedTasks {
+		var low bson.RawValue
+		var high bson.RawValue
+		if task.Def.Low != nil {
+			low = task.Def.Low.(bson.RawValue)
+		}
+		if task.Def.High != nil {
+			high = task.Def.High.(bson.RawValue)
+		}
+		partitions = append(partitions, &adiomv1.Partition{
+			Namespace:      fmt.Sprintf("%v.%v", task.Def.Db, task.Def.Col),
+			Cursor:         mongoconn.EncodeCursor(low, high),
+			EstimatedCount: uint64(task.EstimatedDocCount),
+		})
+	}
+	if len(nsTasks) > 1 {
+		rand.Shuffle(len(partitions), func(i, j int) { partitions[i], partitions[j] = partitions[j], partitions[i] })
+	}
+	return partitions, nil
+}
+
 // partitionTasksIfNecessary checks all the namespace tasks and partitions them if necessary
 // returns the final list of tasks to be executed with unique task ids
 func (cc *planner) partitionTasksIfNecessary(namespaceTasks []iface.Namespace) ([]iface.ReadPlanTask, error) {
+	if len(namespaceTasks) == 0 {
+		return nil, nil
+	}
 	countCheckChannel := make(chan iface.Namespace, len(namespaceTasks))
 	approxTasksChannel := make(chan iface.ReadPlanTask, len(namespaceTasks))
 

@@ -70,6 +70,10 @@ func CosmosFlagsCommandFlags() []cli.Flag {
 			Name:  "per-namespace-streams",
 			Usage: "Each namespace has a separate stream",
 		},
+		&cli.StringFlag{
+			Name:  "config",
+			Usage: "path to the Cosmos connector YAML configuration",
+		},
 	}
 }
 
@@ -91,6 +95,7 @@ func ParseCosmosFlags(c *cli.Context) (*CosmosFlags, error) {
 	cfg.CosmosParallelPartitionWorkers = int32(c.Int("cosmos-parallel-partition-workers"))
 	cfg.CosmosStreamDeletesEnabled = c.Bool("cosmos-stream-deletes-enabled")
 	cfg.PerNamespaceStreams = c.Bool("per-namespace-streams")
+	cfg.Config = c.String("config")
 	return cfg, nil
 }
 
