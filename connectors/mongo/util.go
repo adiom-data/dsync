@@ -146,7 +146,8 @@ func GetMongoFlavor(connectionString string) MongoFlavor {
 	return FlavorMongoDB
 }
 
-func stringToQuery(queryStr string) (bson.D, error) {
+// ParseInitialSyncQuery decodes the Extended JSON filter used by ListData.
+func ParseInitialSyncQuery(queryStr string) (bson.D, error) {
 	if queryStr == "" {
 		return bson.D{}, nil
 	}
@@ -156,7 +157,7 @@ func stringToQuery(queryStr string) (bson.D, error) {
 	var query bson.D
 	err := bson.UnmarshalExtJSON(content, false, &query)
 	if err != nil {
-		return bson.D{}, fmt.Errorf("error parsing query as Extended JSON: %v", err)
+		return bson.D{}, fmt.Errorf("error parsing query as Extended JSON: %w", err)
 	}
 	return query, nil
 }

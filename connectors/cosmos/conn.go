@@ -29,6 +29,7 @@ const (
 
 type ConnectorSettings struct {
 	mongoconn.ConnectorSettings
+	Partitioning                Partitioning
 	MaxNumNamespaces            int    //we don't want to have too many parallel changestreams (after 10-15 we saw perf impact)
 	NumParallelPartitionWorkers int    //number of workers used for partitioning
 	partitionKey                string //partition key to use for collections
@@ -43,7 +44,13 @@ func (s ConnectorSettings) Validate() error {
 	if s.EmulateDeletes && (s.PerNamespaceStreams || s.FullDocumentKey) {
 		return errors.New("--cosmos-deletes-cdc cannot be combined with --per-namespace-streams or --full-document-key")
 	}
-	return nil
+	if s.NumParallelPartitionWorkers < 0 || s.TargetDocCountPerPartition < 0 || s.MaxNumNamespaces < 0 || s.DeletesCheckInterval < 0 {
+		return errors.New("Cosmos worker counts, partition size, namespace limit and delete interval cannot be negative")
+	}
+	if _, err := mongoconn.ParseInitialSyncQuery(s.Query); err != nil {
+		return fmt.Errorf("invalid initial-sync-query: %w", err)
+	}
+	return s.Partitioning.validate()
 }
 
 func setDefault[T comparable](field *T, defaultValue T) {
@@ -193,29 +200,9 @@ func (c *conn) GeneratePlan(ctx context.Context, r *connect.Request[adiomv1.Gene
 			Client:   c.client,
 			settings: c.connectorSettings,
 		}
-		partitionedTasks, err := p.partitionTasksIfNecessary(nsTasks)
+		partitions, err = p.initialPartitions(nsTasks)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInternal, err)
-		}
-		if len(nsTasks) > 1 {
-			shuffleTasks(partitionedTasks)
-		}
-
-		// TODO: clean up read plan task usage
-		for _, task := range partitionedTasks {
-			var low bson.RawValue
-			var high bson.RawValue
-			if task.Def.Low != nil {
-				low = task.Def.Low.(bson.RawValue)
-			}
-			if task.Def.High != nil {
-				high = task.Def.High.(bson.RawValue)
-			}
-			partitions = append(partitions, &adiomv1.Partition{
-				Namespace:      fmt.Sprintf("%v.%v", task.Def.Db, task.Def.Col),
-				Cursor:         mongoconn.EncodeCursor(low, high),
-				EstimatedCount: uint64(task.EstimatedDocCount),
-			})
 		}
 	} else {
 		partitions = initialPartitions

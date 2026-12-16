@@ -395,16 +395,29 @@ func (c *conn) GetNamespaceMetadata(ctx context.Context, r *connect.Request[adio
 	}), nil
 }
 
-func EncodeCursor(low bson.RawValue, high bson.RawValue) []byte {
+func EncodeCursor(low, high bson.RawValue) []byte {
+	return encodeCursor(low, high, false)
+}
+
+// EncodeHalfOpenCursor persists [low, high) semantics across restarts.
+// Historical cursors use (low, high].
+func EncodeHalfOpenCursor(low, high bson.RawValue) []byte {
+	return encodeCursor(low, high, true)
+}
+
+func encodeCursor(low, high bson.RawValue, halfOpen bool) []byte {
 	if low.IsZero() && high.IsZero() {
 		return nil
 	}
 	var d bson.D
+	if halfOpen {
+		d = append(d, bson.E{Key: "halfOpen", Value: true})
+	}
 	if !low.IsZero() {
-		d = append(d, bson.E{"low", low})
+		d = append(d, bson.E{Key: "low", Value: low})
 	}
 	if !high.IsZero() {
-		d = append(d, bson.E{"high", high})
+		d = append(d, bson.E{Key: "high", Value: high})
 	}
 	res, _ := bson.Marshal(d)
 	return res
@@ -420,31 +433,29 @@ func DecodeCursor(cursor []byte) (bson.RawValue, bson.RawValue) {
 	return low, high
 }
 
-func createFindFilterFromCursor(cursor []byte) bson.D {
+func createFindFilterFromCursor(cursor []byte, query bson.D) bson.D {
 	low, high := DecodeCursor(cursor)
 
-	if low.IsZero() && high.IsZero() { //no boundaries
-		return bson.D{}
-	} else if low.IsZero() { //only upper boundary
-		return bson.D{
-			{"_id", bson.D{
-				{"$lte", high},
-			}},
-		}
-	} else if high.IsZero() { //only lower boundary
-		return bson.D{
-			{"_id", bson.D{
-				{"$gt", low},
-			}},
-		}
-	} else { //both boundaries
-		return bson.D{
-			{"_id", bson.D{
-				{"$gt", low},
-				{"$lte", high},
-			}},
-		}
+	lower, upper := "$gt", "$lte"
+	if halfOpen, _ := bson.Raw(cursor).Lookup("halfOpen").BooleanOK(); halfOpen {
+		lower, upper = "$gte", "$lt"
 	}
+	var bounds bson.D
+	if !low.IsZero() {
+		bounds = append(bounds, bson.E{Key: lower, Value: low})
+	}
+	if !high.IsZero() {
+		bounds = append(bounds, bson.E{Key: upper, Value: high})
+	}
+	if len(bounds) == 0 {
+		return query
+	}
+	filter := bson.D{{Key: "_id", Value: bounds}}
+	// A second top-level _id key could silently override the partition range.
+	if slices.ContainsFunc(query, func(e bson.E) bool { return e.Key == "_id" }) {
+		return bson.D{{Key: "$and", Value: bson.A{filter, query}}}
+	}
+	return append(filter, query...)
 }
 
 // ListData implements adiomv1connect.ConnectorServiceHandler.
@@ -474,11 +485,7 @@ func (c *conn) ListData(ctx context.Context, r *connect.Request[adiomv1.ListData
 		}
 		c.buffersMutex.Unlock()
 
-		filter := createFindFilterFromCursor(r.Msg.GetPartition().GetCursor())
-		if len(c.query) > 0 { //if a query is provided, append it to the filter
-			filter = append(filter, c.query...)
-		}
-
+		filter := createFindFilterFromCursor(partition.GetCursor(), c.query)
 		cursor, err := collection.Find(ctx, filter)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
@@ -1320,7 +1327,7 @@ func NewConn(connSettings ConnectorSettings) (adiomv1connect.ConnectorServiceHan
 
 func NewConnWithClient(client *mongo.Client, settings ConnectorSettings) adiomv1connect.ConnectorServiceHandler {
 	ctx, cancel := context.WithCancel(context.Background())
-	query, err := stringToQuery(settings.Query)
+	query, err := ParseInitialSyncQuery(settings.Query)
 	if err != nil {
 		slog.Error(fmt.Sprintf("Failed to parse query (%v): %v", settings.Query, err))
 	}

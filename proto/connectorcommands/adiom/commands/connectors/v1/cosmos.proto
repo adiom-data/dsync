@@ -41,4 +41,8 @@ message CosmosFlags {
     name: "per-namespace-streams"
     usage: "Each namespace has a separate stream"
   }];
+  string config = 8 [(commandargs.v1.flag) = {
+    name: "config"
+    usage: "path to the Cosmos connector YAML configuration"
+  }];
 }

@@ -353,8 +353,8 @@ func GetRegisteredConnectors() []RegisteredConnector {
 					if err != nil {
 						return nil, err
 					}
-					settings := cosmosSettingsFromFlags(flags, args[0], as)
-					if err := settings.Validate(); err != nil {
+					settings, err := cosmosSettingsFromFlags(flags, args[0], as, c.IsSet)
+					if err != nil {
 						return nil, err
 					}
 					return cosmos.NewConn(settings), nil
@@ -751,7 +751,7 @@ func mongoSettingsFromFlags(f *connectorsv1.MongoFlags, connString string) mongo
 	return s
 }
 
-func cosmosSettingsFromFlags(f *connectorsv1.CosmosFlags, connString string, as AdditionalSettings) cosmos.ConnectorSettings {
+func cosmosSettingsFromFlags(f *connectorsv1.CosmosFlags, connString string, as AdditionalSettings, explicit func(string) bool) (cosmos.ConnectorSettings, error) {
 	s := cosmos.ConnectorSettings{
 		ConnectorSettings:           mongoBaseSettingsFromFlags(f.Mongo, connString),
 		MaxNumNamespaces:            int(f.CosmosReaderMaxNamespaces),
@@ -759,9 +759,6 @@ func cosmosSettingsFromFlags(f *connectorsv1.CosmosFlags, connString string, as 
 		WithDelete:                  f.CosmosStreamDeletesEnabled,
 	}
 	s.PerNamespaceStreams = f.GetPerNamespaceStreams()
-	if as.BaseThreadCount != 0 && s.NumParallelPartitionWorkers == 0 {
-		s.NumParallelPartitionWorkers = as.BaseThreadCount / 2
-	}
 	if f.CosmosDeleteInterval != nil {
 		s.DeletesCheckInterval = f.CosmosDeleteInterval.AsDuration()
 	}
@@ -769,7 +766,17 @@ func cosmosSettingsFromFlags(f *connectorsv1.CosmosFlags, connString string, as 
 		s.EmulateDeletes = true
 		s.WitnessMongoConnString = f.CosmosDeletesCdc
 	}
-	return s
+	if f.Config != "" {
+		cfg, err := cosmos.LoadConfig(f.Config)
+		if err != nil {
+			return s, err
+		}
+		cfg.Apply(&s, explicit)
+	}
+	if as.BaseThreadCount != 0 && s.NumParallelPartitionWorkers == 0 {
+		s.NumParallelPartitionWorkers = as.BaseThreadCount / 2
+	}
+	return s, s.Validate()
 }
 
 func fakeSourceFromFlags(f *connectorsv1.FakeSourceFlags) (adiomv1connect.ConnectorServiceHandler, error) {

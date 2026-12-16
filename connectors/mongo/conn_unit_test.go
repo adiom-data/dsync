@@ -463,3 +463,34 @@ func TestFailuresFromBulkWrite_WriteConcernIsRequestError(t *testing.T) {
 	_, ok := failuresFromBulkWrite(err, []indexedWriteModel{{indices: []uint32{0}}}, false)
 	assert.False(t, ok)
 }
+
+func TestPartitionCursorFilters(t *testing.T) {
+	rawString := func(s string) bson.RawValue {
+		typ, data, err := bson.MarshalValue(s)
+		require.NoError(t, err)
+		return bson.RawValue{Type: typ, Value: data}
+	}
+	b, c, none := rawString("b"), rawString("c"), bson.RawValue{}
+	require.Empty(t, createFindFilterFromCursor(nil, nil))
+	for _, tc := range []struct {
+		cursor []byte
+		want   bson.D
+	}{
+		{EncodeHalfOpenCursor(none, b), bson.D{{Key: "$lt", Value: b}}},
+		{EncodeHalfOpenCursor(b, c), bson.D{{Key: "$gte", Value: b}, {Key: "$lt", Value: c}}},
+		{EncodeHalfOpenCursor(c, none), bson.D{{Key: "$gte", Value: c}}},
+		{EncodeCursor(none, b), bson.D{{Key: "$lte", Value: b}}},
+		{EncodeCursor(b, c), bson.D{{Key: "$gt", Value: b}, {Key: "$lte", Value: c}}},
+		{EncodeCursor(c, none), bson.D{{Key: "$gt", Value: c}}},
+	} {
+		require.Equal(t, bson.D{{Key: "_id", Value: tc.want}}, createFindFilterFromCursor(tc.cursor, nil))
+	}
+
+	query := bson.D{{Key: "_id", Value: "b"}}
+	require.Equal(t, query, createFindFilterFromCursor(nil, query))
+	cursor := EncodeHalfOpenCursor(b, c)
+	partition := createFindFilterFromCursor(cursor, nil)
+	require.Equal(t, bson.D{{Key: "$and", Value: bson.A{partition, query}}}, createFindFilterFromCursor(cursor, query))
+	tenant := bson.E{Key: "tenant", Value: "north"}
+	require.Equal(t, bson.D{partition[0], tenant}, createFindFilterFromCursor(cursor, bson.D{tenant}))
+}
