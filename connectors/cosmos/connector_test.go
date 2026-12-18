@@ -89,7 +89,9 @@ func TestCosmosConnectorSuite2(t *testing.T) {
 	tSuite := test2.NewConnectorTestSuite(ns, func() adiomv1connect.ConnectorServiceClient {
 		return test2.ClientFromHandler(NewConn(settings))
 	}, func(ctx context.Context) error {
-		if err := col.Database().Drop(ctx); err != nil {
+		// Drop only the collection: the database may carry shared throughput
+		// that has to survive between tests.
+		if err := col.Drop(ctx); err != nil {
 			return err
 		}
 
