@@ -66,7 +66,7 @@ Additionally, dsync supports load levels, rate limiting, namespace filtering and
 
 
 # Quickstart
-Follow these simple instructions to get dsync up and running and perform a migration from our Cosmos DB demo instance to your MongoDB destination.
+Follow these simple instructions to get dsync up and running and sync generated test data from the built-in fake source to your MongoDB destination.
 
 ## 1. Get Dsync
 
@@ -104,21 +104,27 @@ mongod --dbpath data_d --logpath mongod_d.log --fork --port 27017
 
 ## 3. Start dsync
 ```
-# You can use our publicly accessible (read-only) Cosmos DB instance
-export COSMOS_DEMO=$(echo bW9uZ29kYjovL2Nvc21vc2RiLWRlbW8taW5zdGFuY2U6SkhiRWpRb2JkWm03YWJEcFp2UzZrWHpBMDRXNTBJd2V4QmlQYnVJWFQ2TElmNkhsV2V4YWphQzhkd042REJ2YVh6ajBnclFrdkwzY0FDRGJONjdxZWc9PUBjb3Ntb3NkYi1kZW1vLWluc3RhbmNlLm1vbmdvLmNvc21vcy5henVyZS5jb206MTAyNTUvP3NzbD10cnVlJnJlcGxpY2FTZXQ9Z2xvYmFsZGImcmV0cnl3cml0ZXM9ZmFsc2UmbWF4SWRsZVRpbWVNUz0xMjAwMDAmYXBwTmFtZT1AY29zbW9zZGItZGVtby1pbnN0YW5jZUA= | base64 --decode)
-
 # Feel free to use your own MongoDB connection string
-export MDB_DEST='mongodb://localhost:27017' 
+export MDB_DEST='mongodb://localhost:27017'
 
-./dsync --progress --logfile dsync.log $COSMOS_DEMO $MDB_DEST
+# Fields added to every generated document (each document also gets its own _id)
+export PAYLOAD='{"customer":{"name":"Jane Doe","email":"jane@example.com","tier":"gold"},"status":"shipped","total":129.99,"currency":"USD","items":[{"sku":"A-100","qty":2,"price":19.99},{"sku":"B-200","qty":1,"price":90.01}],"tags":["web","promo"]}'
+
+# /dev/fakesource generates test documents and a continuous stream of updates.
+# --namespace-prefix demo.ns writes them to the demo.ns0 and demo.ns1 collections,
+# and --num-docs-per-partition 500000 makes 3 million documents in total
+# (2 collections x 3 partitions x 500,000 documents).
+# Dsync serves a progress report on localhost:8080; to use another port, add
+# --web-port <port> before /dev/fakesource.
+./dsync --progress --logfile dsync.log /dev/fakesource --namespace-prefix demo.ns --num-docs-per-partition 500000 --payload-json "$PAYLOAD" $MDB_DEST
 ```
-Now Dsync should be running! Feel free to interrupt the sync process (via Ctrl+C) it once the initial sync is done. The demo database has a few million records and the resources are shared - allow 5-10 minutes for the process to complete.
+Now Dsync should be running! The fake source creates 3 million order-like documents of about 300 bytes each; allow about a minute for the initial sync to complete. The initial sync is done when the progress view shows "2/2 Namespaces synced" and "Processing change stream events". The fake source keeps generating updates (about 125 per second) and Dsync keeps replicating them until you interrupt it (via Ctrl+C).
 
 ## 4. Check the data
 ```
 mongosh $MDB_DEST
 ```
-Congratulations! You should be able to access the 'odc' database and see the collections in it that were migrated from the Cosmos DB.
+Congratulations! You should be able to access the 'demo' database and see the 'ns0' and 'ns1' collections in it that were synced from the fake source.
 
 # Development Tips
 
